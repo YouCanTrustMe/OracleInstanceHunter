@@ -1,12 +1,14 @@
 """Pinned status message, journal, /info and the day summary (status_board.py)."""
 
 import datetime
+import logging
 import re
 import time
 import unittest
 from unittest import mock
 
 import _setup
+import notifier
 import status_board
 from status_board import Board
 
@@ -192,6 +194,80 @@ class DaySummary(unittest.TestCase):
         b.today.update(tries=10, capacity=10)
         b.roll_day_if_new()
         self.assertIn("✅ No errors", _setup.sent[-1][1]["text"])
+
+
+
+@mock.patch("server_stats.memory", lambda: OK_MEM)
+@mock.patch("server_stats.disk", lambda path="/": OK_DISK)
+class TelegramRefresh(unittest.TestCase):
+    """What the board does with each answer to editMessageText."""
+
+    def run_edits(self, answers):
+        b = board()
+        b.msg_id = 100
+        it = iter(answers)
+        with mock.patch("notifier.edit_message", lambda mid, text: next(it)), \
+                mock.patch("notifier.send_message", return_value=200) as send, \
+                mock.patch("notifier.unpin_message") as unpin, \
+                mock.patch("notifier.pin_message") as pin:
+            for _ in answers:
+                b.refresh()
+        return b, send, unpin, pin
+
+    def test_network_failures_keep_the_message(self):
+        b, send, _, _ = self.run_edits(["failed"] * 5)
+        self.assertEqual(b.msg_id, 100)
+        send.assert_not_called()
+
+    def test_gone_sends_and_pins_a_new_one(self):
+        b, send, unpin, pin = self.run_edits(["gone"])
+        self.assertEqual(b.msg_id, 200)
+        unpin.assert_called_once_with(100)
+        pin.assert_called_once_with(200)
+
+    def test_new_one_only_after_refusals_in_a_row(self):
+        b, send, _, _ = self.run_edits(["refused", "refused", "ok", "refused", "refused"])
+        self.assertEqual(b.msg_id, 100)  # an "ok" between resets the count
+        send.assert_not_called()
+        b, send, _, _ = self.run_edits(["refused"] * status_board.REFUSALS_BEFORE_RESEND)
+        self.assertEqual(b.msg_id, 200)
+
+    def test_telegram_down_for_the_new_message_keeps_the_old_id(self):
+        b = board()
+        b.msg_id = 100
+        with mock.patch("notifier.edit_message", lambda mid, text: "gone"), \
+                mock.patch("notifier.send_message", return_value=None), \
+                mock.patch("notifier.pin_message") as pin:
+            b.refresh()
+        self.assertEqual(b.msg_id, 100)
+        pin.assert_not_called()
+
+
+class TelegramLayer(unittest.TestCase):
+    """notifier.edit_message on Telegram's real answers (requests faked)."""
+
+    def edit(self, reply):
+        resp = mock.Mock()
+        resp.json.return_value = reply
+        with mock.patch("notifier._api", _setup.real_api), \
+                mock.patch("requests.post", return_value=resp), \
+                self.assertLogs("notifier", "INFO") as logs:
+            logging.getLogger("notifier").info("start")
+            result = notifier.edit_message(1, "x")
+        return result, [l for l in logs.output if "start" not in l]
+
+    def test_not_modified_is_ok_and_silent(self):
+        result, logs = self.edit({"ok": False, "description": "Bad Request: message is not modified: same"})
+        self.assertEqual(result, "ok")
+        self.assertEqual(logs, [])
+
+    def test_answers_mapped(self):
+        self.assertEqual(self.edit({"ok": True})[0], "ok")
+        self.assertEqual(self.edit({"ok": False, "error_code": 429, "description": "retry after 4"})[0], "failed")
+        self.assertEqual(self.edit({"ok": False, "description": "message to edit not found"})[0], "gone")
+        result, logs = self.edit({"ok": False, "description": "can't parse entities"})
+        self.assertEqual(result, "refused")
+        self.assertTrue(logs)  # a real refusal is logged
 
 
 if __name__ == "__main__":

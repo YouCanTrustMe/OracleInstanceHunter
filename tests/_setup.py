@@ -20,6 +20,7 @@ os.chdir(tempfile.mkdtemp(prefix="hunter-tests-"))
 
 import notifier  # noqa: E402
 
+real_api = notifier._api  # for tests of the Telegram layer itself
 sent = []  # (method, payload) of every Telegram call
 
 
