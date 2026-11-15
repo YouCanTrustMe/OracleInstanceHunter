@@ -3,9 +3,11 @@
 The chat stays quiet; the pinned message shows only what matters right now (next
 try, today's counts, 429s, problems, journal). Totals, settings and server details
 live in /info. Counters live in hunter_state.json so a restart doesn't lose them.
-Times are <tg-time> entities: Telegram shows them relative ("in 2 minutes") in the
-viewer's own time zone and keeps them ticking; the HH:MM fallback is what a copy,
-a notification or an old client shows.
+Times outside the journal are <tg-time> entities in the viewer's own time zone; only
+"Next" is relative and ticks ("in 2 minutes"), the others are plain HH:MM so the board
+doesn't have several clocks running at once. The HH:MM fallback is what a copy, a
+notification or an old client shows. Journal times are plain text: Telegram for phones
+draws a <tg-time> past the folded edge of a collapsed quote.
 """
 
 import datetime
@@ -49,7 +51,11 @@ def tg_time(when: datetime.datetime, fmt: str = "r") -> str:
 
 
 def _pct(part: int, whole: int) -> str:
-    return f"{100 * part / whole:.0f}%" if whole else "0%"
+    if not whole:
+        return "0%"
+    if part and 100 * part / whole < 1:
+        return "&lt;1%"  # "<1%" (6 of 1 235 is not "0%"); escaped: the text is HTML
+    return f"{100 * part / whole:.0f}%"
 
 
 def _problems(t: dict) -> str:
@@ -302,7 +308,7 @@ class Board:
         if t["throttled"]:
             last = ""
             if self.last_429:
-                last = f" · last {tg_time(datetime.datetime.fromtimestamp(self.last_429, TZ))}"
+                last = f" · last {tg_time(datetime.datetime.fromtimestamp(self.last_429, TZ), 't')}"
             lines.append(f"🚦 Throttled (429) <b>{_num(t['throttled'])}</b> · {_pct(t['throttled'], t['tries'])}{last}")
         problems = _problems(t)
         if problems:
@@ -316,9 +322,10 @@ class Board:
             for ts, text, count in reversed(self.journal):
                 when = datetime.datetime.fromtimestamp(ts, TZ)
                 times = f" ×{count}" if count > 1 else ""
-                rows.append(f"{tg_time(when, 't' if when.date() == now.date() else 'dt')} {notifier.esc(text)}{times}")
+                stamp = f"{when:%H:%M}" if when.date() == now.date() else f"{when:%d.%m %H:%M}"
+                rows.append(f"{stamp} {notifier.esc(text)}{times}")
             lines += ["", "📝 <b>Journal</b>", "<blockquote expandable>" + "\n".join(rows) + "</blockquote>"]
-        lines.append(f"<i>updated {tg_time(now)}</i>")
+        lines.append(f"<i>updated {tg_time(now, 't')}</i>")
         return "\n".join(lines)
 
     def info(self) -> str:
@@ -340,7 +347,8 @@ class Board:
         if self.edge:
             last = ""
             if self.last_429:
-                last = f" · last 429 {tg_time(datetime.datetime.fromtimestamp(self.last_429, TZ))}"
+                when = datetime.datetime.fromtimestamp(self.last_429, TZ)
+                last = f" · last 429 {tg_time(when, 't' if when.date() == now.date() else 'dt')}"
             lines.append(f"      OCI limit ≈ {self.edge:.0f} s{last}")
             if self.hold:
                 lines.append(f"      holding {self.hold} more tries before going lower")

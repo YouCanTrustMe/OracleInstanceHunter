@@ -48,6 +48,7 @@ class Render(unittest.TestCase):
         b.attempt("throttled", 90)
         text = b.render()
         self.assertIn("🚦 Throttled (429) <b>16</b> · 8% · last <tg-time", text)
+        self.assertEqual(text.count('format="r"'), 1)  # only "Next" ticks
         self.assertIn("⚠️ Errors <b>1</b>", text)
         self.assertNotIn("network", text)
 
@@ -58,6 +59,11 @@ class Render(unittest.TestCase):
         text = b.render()
         self.assertIn("🟢 <b>Done</b> · ✅⬜️ <b>1/2</b>", text)
         self.assertNotIn("Next", text)
+
+    def test_small_share_is_not_zero_percent(self):
+        self.assertEqual(status_board._pct(6, 1235), "&lt;1%")  # HTML: a bare "<1" breaks parsing
+        self.assertEqual(status_board._pct(0, 1235), "0%")
+        self.assertEqual(status_board._pct(43, 2366), "2%")
 
     def test_tg_time_fallback_is_never_empty(self):
         when = datetime.datetime(2026, 11, 9, 7, 5, tzinfo=status_board.TZ)
@@ -82,6 +88,7 @@ class Journal(unittest.TestCase):
         text = b.render()
         quote = text[text.index("<blockquote expandable>"):]
         self.assertLess(quote.index("second"), quote.index("first"))
+        self.assertNotIn("tg-time", quote[:quote.index("</blockquote>")])  # phones draw it outside a folded quote
 
     def test_stop_then_start_is_one_restarted_line(self):
         b = board()
