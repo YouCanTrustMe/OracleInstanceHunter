@@ -55,7 +55,8 @@ def _api(method: str, files: dict = None, to_chat: bool = True, **payload) -> di
     except Exception as e:
         logger.warning("Telegram %s failed: %s", method, e)
         return None
-    if not reply.get("ok"):
+    if not reply.get("ok") and "not modified" not in str(reply.get("description", "")):
+        # "not modified" = the board already shows this text: nothing went wrong
         logger.warning("Telegram %s refused: %s", method, reply.get("description"))
     return reply
 
