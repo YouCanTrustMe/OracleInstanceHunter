@@ -1,13 +1,13 @@
 """status_board.py — one pinned Telegram message, edited in place after every attempt.
 
-The chat stays quiet; the pinned message shows only what matters right now (next
-try, today's counts, 429s, problems, journal). Totals, settings and server details
-live in /info. Counters live in hunter_state.json so a restart doesn't lose them.
+The chat stays quiet; the pinned message shows only what matters right now (scout,
+next try, today's counts and 429s, problems). Totals, settings, server details and
+the journal of recent events live in /info. Counters live in hunter_state.json so a restart doesn't lose them.
 Times outside the journal are <tg-time> entities in the viewer's own time zone; only
 "Next" is relative and ticks ("in 2 minutes"), the others are plain HH:MM so the board
 doesn't have several clocks running at once. The HH:MM fallback is what a copy, a
-notification or an old client shows. Journal times are plain text: Telegram for phones
-draws a <tg-time> past the folded edge of a collapsed quote.
+notification or an old client shows. Journal times (in /info) are plain text: Telegram
+for phones draws a <tg-time> past the folded edge of a collapsed quote.
 """
 
 import datetime
@@ -190,7 +190,7 @@ class Board:
 
     # ---- events ----------------------------------------------------------------
     def event(self, text: str) -> None:
-        """Add a line to the journal shown at the bottom of the pinned message."""
+        """Add a line to the journal of recent events (bottom of /info)."""
         with self._lock:
             now = time.time()
             last = self.journal[-1] if self.journal else None
@@ -301,31 +301,34 @@ class Board:
         t = self.today
 
         lines = [f"{head} · {boxes} <b>{won}/{target}</b>", ""]
+        if self.phase == "hunting" and self.scout_interval:
+            n_ads = len(config.AVAILABILITY_DOMAINS)
+            scout = (f"🔭 Scout every {self.scout_interval:g} s · {n_ads} AD{'s' if n_ads > 1 else ''}"
+                     f" · <b>{_num(t['checks'])}</b> checks today")
+            if t["seen"]:
+                scout += f" · capacity seen <b>{t['seen']}×</b>"
+            health = self.scout_health()
+            if health:
+                scout += f" · ⚠️ {notifier.esc(health)}"
+            lines.append(scout)
         if self.phase == "hunting" and self.next_try:
             # "3 minutes ago" here while hunting = the hunter is stuck
             lines.append(f"⏭ Next {tg_time(self.next_try)} · {self.ads_label} · pause <b>{self.pause:.0f} s</b>")
-        lines.append(f"📊 Today <b>{_num(t['tries'])}</b> tries")
+        today = f"📊 Today <b>{_num(t['tries'])}</b> tries"
         if t["throttled"]:
-            last = ""
+            today += f" · 429: <b>{_num(t['throttled'])}</b> ({_pct(t['throttled'], t['tries'])})"
             if self.last_429:
-                last = f" · last {tg_time(datetime.datetime.fromtimestamp(self.last_429, TZ), 't')}"
-            lines.append(f"🚦 Throttled (429) <b>{_num(t['throttled'])}</b> · {_pct(t['throttled'], t['tries'])}{last}")
+                today += f" · last {tg_time(datetime.datetime.fromtimestamp(self.last_429, TZ), 't')}"
+        lines.append(today)
         problems = _problems(t)
         if problems:
             lines.append(f"⚠️ {problems}")
         server = _server_alert()
         if server:
             lines.append(server)
-
-        if self.journal:
-            rows = []
-            for ts, text, count in reversed(self.journal):
-                when = datetime.datetime.fromtimestamp(ts, TZ)
-                times = f" ×{count}" if count > 1 else ""
-                stamp = f"{when:%H:%M}" if when.date() == now.date() else f"{when:%d.%m %H:%M}"
-                rows.append(f"{stamp} {notifier.esc(text)}{times}")
-            lines += ["", "📝 <b>Journal</b>", "<blockquote expandable>" + "\n".join(rows) + "</blockquote>"]
-        lines.append(f"<i>updated {tg_time(now, 't')}</i>")
+        # No journal here: it was mostly restarts; wins, errors and outages get their
+        # own messages. It lives at the bottom of /info.
+        lines += ["", f"<i>updated {tg_time(now, 't')}</i>"]
         return "\n".join(lines)
 
     def info(self) -> str:
@@ -379,6 +382,15 @@ class Board:
         except Exception:
             pass
         lines.append(f"🔖 Code {_code_version()}")
+
+        if self.journal:
+            rows = []
+            for ts, text, count in reversed(self.journal):
+                when = datetime.datetime.fromtimestamp(ts, TZ)
+                times = f" ×{count}" if count > 1 else ""
+                stamp = f"{when:%H:%M}" if when.date() == now.date() else f"{when:%d.%m %H:%M}"
+                rows.append(f"{stamp} {notifier.esc(text)}{times}")
+            lines += ["", "📝 <b>Recent events</b>", "<blockquote expandable>" + "\n".join(rows) + "</blockquote>"]
         return "\n".join(lines)
 
     # ---- telegram --------------------------------------------------------------

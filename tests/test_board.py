@@ -40,7 +40,7 @@ class Render(unittest.TestCase):
         self.assertIn("🟡 <b>Hunting</b> · ⬜️⬜️ <b>0/2</b>", text)
         self.assertIn("⏭ Next <tg-time", text)
         self.assertIn("📊 Today <b>10</b> tries", text)
-        for absent in ("🚦", "⚠️", "🖥", "Σ", "<code>", "tg-spoiler"):
+        for absent in ("429", "⚠️", "🖥", "Σ", "<code>", "tg-spoiler", "🔭", "blockquote"):
             self.assertNotIn(absent, text)
         self.assertTrue(balanced(text))
 
@@ -49,10 +49,25 @@ class Render(unittest.TestCase):
         b.today.update(tries=200, capacity=184, throttled=15, errors=1)
         b.attempt("throttled", 90)
         text = b.render()
-        self.assertIn("🚦 Throttled (429) <b>16</b> · 8% · last <tg-time", text)
+        self.assertIn("📊 Today <b>201</b> tries · 429: <b>16</b> (8%) · last <tg-time", text)
         self.assertEqual(text.count('format="r"'), 1)  # only "Next" ticks
         self.assertIn("⚠️ Errors <b>1</b>", text)
         self.assertNotIn("network", text)
+
+    def test_scout_line_first_with_capacity_and_trouble(self):
+        b = board()
+        b.scout_interval = 1
+        b.next_try = status_board._now()
+        b.scout_checked()
+        lines = b.render().splitlines()
+        self.assertEqual(lines[2], "🔭 Scout every 1 s · 1 AD · <b>1</b> checks today")
+        self.assertTrue(lines[3].startswith("⏭ Next"))
+        b.scout_note("seen")
+        b.scout_health = lambda: "report rate limited, checking every 2 s for now"
+        self.assertEqual(b.render().splitlines()[2], "🔭 Scout every 1 s · 1 AD · <b>1</b> checks today"
+                         " · capacity seen <b>1×</b> · ⚠️ report rate limited, checking every 2 s for now")
+        b.phase = "done"
+        self.assertNotIn("🔭", b.render())
 
     def test_won_slot_and_done_phase(self):
         b = board()
@@ -87,7 +102,8 @@ class Journal(unittest.TestCase):
         b = board()
         b.event("first")
         b.event("second")
-        text = b.render()
+        self.assertNotIn("second", b.render())  # not on the board any more
+        text = b.info()
         quote = text[text.index("<blockquote expandable>"):]
         self.assertLess(quote.index("second"), quote.index("first"))
         self.assertNotIn("tg-time", quote[:quote.index("</blockquote>")])  # phones draw it outside a folded quote
@@ -133,7 +149,7 @@ class Journal(unittest.TestCase):
     def test_event_text_is_escaped(self):
         b = board()
         b.event("❌ OCI service error: <weird>")
-        self.assertIn("&lt;weird&gt;", b.render())
+        self.assertIn("&lt;weird&gt;", b.info())
 
 
 @mock.patch("server_stats.memory", lambda: OK_MEM)
