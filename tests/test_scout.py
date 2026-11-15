@@ -31,13 +31,31 @@ class ScoutUnit(unittest.TestCase):
         return scout.Scout(list(ads), 2, check=check)
 
     def test_yes_wakes_and_take_returns_that_ad(self):
-        s = self.make(["OUT_OF_HOST_CAPACITY", "AVAILABLE"])
-        s.step()
+        s = self.make(["OUT_OF_HOST_CAPACITY"] * 3 + ["AVAILABLE"])
+        s.step()  # one round = every AD
         self.assertFalse(s.wake.is_set())
         self.assertIsNone(s.take())
-        s.step()
+        s.step()  # starts one AD further: AD-2 "no", AD-1 "yes"
         self.assertTrue(s.wake.is_set())
-        self.assertEqual(s.take(), AD2)
+        self.assertEqual(s.take(), AD1)
+
+    def test_every_round_checks_every_ad_starting_one_further(self):
+        asked = []
+        s = scout.Scout([AD1, AD2], 1, check=lambda ad: asked.append(ad) or "OUT_OF_HOST_CAPACITY")
+        s.step()
+        s.step()
+        self.assertEqual(asked, [AD1, AD2, AD2, AD1])  # a 429 mid-round hits a different AD
+
+    def test_report_429_ends_the_round(self):
+        asked = []
+
+        def check(ad):
+            asked.append(ad)
+            raise err(429)
+        s = scout.Scout([AD1, AD2], 1, check=check)
+        s.step()
+        self.assertEqual(asked, [AD1])
+        self.assertEqual(s._next_wait, 2)
 
     def test_no_after_yes_clears_it(self):
         s = self.make(["AVAILABLE", "OUT_OF_HOST_CAPACITY"], ads=(AD1,))
@@ -59,12 +77,12 @@ class ScoutUnit(unittest.TestCase):
         self.assertIsNone(s.take())
 
     def test_false_alarm_ignores_only_that_ad(self):
-        s = self.make(["AVAILABLE", "AVAILABLE"])
+        s = self.make(["AVAILABLE", "OUT_OF_HOST_CAPACITY", "AVAILABLE", "AVAILABLE"])
         s.step()
         s.false_alarm(AD1)
         self.assertIsNone(s.take())
         s.wake.clear()
-        s.step()  # AD-2 says yes: still watched
+        s.step()  # AD-1 still "yes" (ignored), AD-2 says yes: still watched
         self.assertTrue(s.wake.is_set())
         self.assertEqual(s.take(), AD2)
 
@@ -90,6 +108,7 @@ class ScoutUnit(unittest.TestCase):
         self.assertEqual(s.health(), "")
         s.step()
         self.assertIn("NotAuthorizedOrNotFound", s.health())
+        s._failing[AD1][2] = 0  # its wait is over
         s.step()
         self.assertEqual(s.health(), "")
 
@@ -111,8 +130,44 @@ class ScoutUnit(unittest.TestCase):
         s = self.make([ConnectionError("reset")], ads=(AD1,))
         s.on_check = lambda: calls.append(1)
         s.step()
-        self.assertEqual(s._next_wait, scout.ERROR_WAIT_S)
+        self.assertGreater(s._next_wait, scout.ERROR_WAIT_S - 1)
         self.assertEqual(calls, [])
+
+    def test_one_failing_ad_does_not_hide_the_others(self):
+        asked = []
+
+        def check(ad):
+            asked.append(ad)
+            if ad == AD1:
+                raise err(404, "NotAuthorizedOrNotFound")
+            return "AVAILABLE"
+        s = scout.Scout([AD1, AD2], 1, check=check)
+        s.step()
+        s.step()  # AD-1 failed: skipped for ERROR_WAIT_S, AD-2 still asked every round
+        self.assertEqual(asked, [AD1, AD2, AD2])
+        self.assertEqual(s.take(), AD2)
+        self.assertEqual(s._next_wait, 1)  # AD-2 answered: no long error wait
+        self.assertIn("for AD-1 (1 in a row)", s.health())
+        s._failing[AD1][2] = 0
+        s.step()
+        self.assertEqual(asked[-2:], [AD1, AD2])
+        self.assertIn("for AD-1 (2 in a row)", s.health())
+
+    def test_round_with_only_a_429_does_not_clear_a_failing_ad(self):
+        s = self.make([ConnectionError("reset"), err(429)], ads=(AD1,))
+        s.step()
+        s._failing[AD1][2] = 0
+        s.step()
+        self.assertIn("report failing for AD-1", s.health())
+
+    def test_slowdown_wears_off_after_clean_rounds_not_calls(self):
+        s = scout.Scout([AD1, AD2, "x:EU-TEST-1-AD-3"], 1, check=lambda ad: "OUT_OF_HOST_CAPACITY")
+        s.interval = 2
+        for _ in range(scout.CLEAN_TO_SPEED_UP - 1):
+            s.step()
+        self.assertEqual(s.interval, 2)
+        s.step()
+        self.assertEqual(s.interval, 1)
 
     def test_seen_counted_once_per_window(self):
         seen = []

@@ -232,7 +232,7 @@ class Board:
         self.poke()
 
     def scout_checked(self) -> None:
-        """One capacity report answered (scout thread, every few seconds: no file write)."""
+        """One capacity report answered (scout thread, every second per AD: no file write)."""
         self.roll_day_if_new()  # after midnight the checks belong to the new day
         with self._lock:
             self.today["checks"] += 1
