@@ -117,13 +117,30 @@ class ScoutUnit(unittest.TestCase):
         s.step()
         self.assertIn("every 4 s", s.health())
 
-    def test_report_429_doubles_interval_then_recovers(self):
-        s = self.make([err(429)] + ["OUT_OF_HOST_CAPACITY"] * scout.CLEAN_TO_SPEED_UP, ads=(AD1,))
-        s.step()
-        self.assertEqual(s.interval, 4)
-        for _ in range(scout.CLEAN_TO_SPEED_UP):
+    def test_report_429_doubles_interval_then_recovers_by_the_clock(self):
+        s = self.make([err(429)] + ["OUT_OF_HOST_CAPACITY"] * 3, ads=(AD1,))
+        with mock.patch("time.time") as now:
+            now.return_value = 1000
             s.step()
-        self.assertEqual(s.interval, 2)
+            self.assertEqual(s.interval, 4)
+            now.return_value = 1000 + scout.SPEED_UP_AFTER_S - 1
+            s.step()
+            self.assertEqual(s.interval, 4)
+            now.return_value = 1000 + scout.SPEED_UP_AFTER_S
+            s.step()
+            self.assertEqual((s.interval, s._next_wait), (2, 2))
+            s.step()  # one step per quiet minute, never below the base
+            self.assertEqual(s.interval, 2)
+
+    def test_full_slowdown_is_over_within_minutes(self):
+        s = scout.Scout([AD1, AD2], 1, check=lambda ad: "OUT_OF_HOST_CAPACITY")
+        s.interval = scout.MAX_INTERVAL_S
+        with mock.patch("time.time") as now:
+            t = s._calm_since = now.return_value = 1000.0
+            while s.interval > s.base:
+                now.return_value += s.interval
+                s.step()
+            self.assertLess(now.return_value - t, 10 * 60)
 
     def test_errors_wait_longer_and_are_not_counted(self):
         calls = []
@@ -159,15 +176,6 @@ class ScoutUnit(unittest.TestCase):
         s._failing[AD1][2] = 0
         s.step()
         self.assertIn("report failing for AD-1", s.health())
-
-    def test_slowdown_wears_off_after_clean_rounds_not_calls(self):
-        s = scout.Scout([AD1, AD2, "x:EU-TEST-1-AD-3"], 1, check=lambda ad: "OUT_OF_HOST_CAPACITY")
-        s.interval = 2
-        for _ in range(scout.CLEAN_TO_SPEED_UP - 1):
-            s.step()
-        self.assertEqual(s.interval, 2)
-        s.step()
-        self.assertEqual(s.interval, 1)
 
     def test_seen_counted_once_per_window(self):
         seen = []

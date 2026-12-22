@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 RETRY_NET_S = 10          # a scout shot hit a network blip / 5xx: again in 10 s if still available
 ERROR_MUTE_S = 300        # a scout shot got a real error (it would only repeat): ignore the scout 5 min
 MAX_INTERVAL_S = 60       # the report itself got a 429: interval doubles, up to this
-CLEAN_TO_SPEED_UP = 100   # this many rounds without a 429 after slowing down → halve the interval again
+SPEED_UP_AFTER_S = 60     # this long without a 429 after slowing down → halve the interval again
 ERROR_WAIT_S = 30         # the report failed (network / other error) for an AD: ask that AD again after this
 
 
@@ -43,7 +43,7 @@ class Scout:
         self._seen = {}       # ad → when the current "yes" window started
         self._last_yes = {}   # ad → time of the latest "yes"
         self._muted_until = 0.0
-        self._clean = 0       # rounds without a 429 since the report slowed us down
+        self._calm_since = 0.0  # the last 429 or the last speed-up after one
         self._failing = {}    # ad → [failures in a row, last error, don't ask before (unix)]
         self._rounds = 0      # each round starts one AD further: a 429 mid-round isn't always the same AD's loss
         self._round_s = 0.0   # how long the last round's calls took
@@ -113,11 +113,12 @@ class Scout:
             soonest = min(f[2] for f in self._failing.values())
             self._next_wait = max(self.interval, soonest - time.time())
         if "429" not in results and "ok" in results and self.interval > self.base:
-            self._clean += 1  # rounds, not calls: N ADs must not speed back up N× sooner
-            if self._clean >= CLEAN_TO_SPEED_UP:
+            # by the clock, not by rounds: 100 rounds at 32 s kept the scout slow for
+            # almost an hour per step (Frankfurt, December 2026)
+            if time.time() - self._calm_since >= SPEED_UP_AFTER_S:
                 self.interval = max(self.base, self.interval / 2)
                 self._next_wait = self.interval
-                self._clean = 0
+                self._calm_since = time.time()
 
     def _check(self, ad: str) -> str:
         """One report call for one AD: "ok", "429", or what went wrong."""
@@ -127,7 +128,7 @@ class Scout:
             if e.status == 429:
                 self.interval = min(MAX_INTERVAL_S, self.interval * 2)
                 self._next_wait = self.interval
-                self._clean = 0
+                self._calm_since = time.time()
                 logger.warning("Scout: capacity report rate limited, checking every %g s now", self.interval)
                 return "429"
             return self._failed(ad, f"{e.status} {e.code}")
