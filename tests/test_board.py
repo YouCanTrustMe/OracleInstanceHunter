@@ -133,10 +133,10 @@ class Journal(unittest.TestCase):
 
     def test_pause_memory_survives_a_restart(self):
         b = board()
-        b.prev_429, b.below_edge = True, 3
+        b.streak_429, b.below_edge = 1, 3
         b.save()
         again = Board(["arm", "arm-2"], "AD-1")
-        self.assertEqual((again.prev_429, again.below_edge), (True, 3))
+        self.assertEqual((again.streak_429, again.below_edge), (1, 3))
 
     def test_old_429_lines_and_2_element_entries_load_cleanly(self):
         _setup.fresh_state()

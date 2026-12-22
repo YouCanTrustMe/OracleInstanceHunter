@@ -179,28 +179,34 @@ def _ad_short(ad: str) -> str:
     return ad.rsplit("-", 1)[-1] if "-AD-" in ad.upper() else ad
 
 
-# Self-tuning pause with a memory of OCI's limit ("edge" = the pause that last got a 429).
+# Self-tuning pause with a memory of OCI's limit ("edge" = the wait that last got a 429).
 # OCI lets roughly one launch call through per N seconds and turns the rest away, so the
-# best place is just above the edge. Simulated on the real Zurich log: ~39 accepted
-# checks/h vs ~32 with the old "-3 s / x1.5" rule (ceiling ~42), and fewer 429s.
+# best place is just above the edge. Rules picked by replaying a month of real 429s
+# (2026-11-22..12-21): Frankfurt ~2 210 -> ~2 530 accepted launches a day, 429s 7.5% -> 3.7%;
+# Zurich ~870 -> ~895, 3.6% -> 2.1%, against the older "+5%, x1.5 on the 2nd, jitter 0-5 s".
+PAUSE_JITTER_S = 2        # 0-2 s on top of every pause
 PAUSE_FAST_STEP_S = 3     # clean answer far above the edge (or no edge known): 3 s shorter
 PAUSE_NEAR_STEP_S = 0.5   # clean answer close to the edge: creep down slowly
 PAUSE_NEAR_ZONE = 1.2     # "close" = less than 20% above the edge
-PAUSE_BACKOFF = 1.05      # after a 429: 5% above the pause that got it ...
-PAUSE_HOLD_TRIES = 20     # ... and stay there for 20 clean answers before creeping down
-PAUSE_REPEAT_X = 1.5      # 429 twice in a row: OCI got stricter, back off hard
+PAUSE_BACKOFF = 1.05      # after a 429: 5% (at least 2 s) above the wait that got it ...
+PAUSE_BACKOFF_MIN_S = 2
+PAUSE_HOLD_TRIES = 40     # ... and stay there for 40 clean answers before creeping down
+PAUSE_AFTER_429_X = 1.35  # only the wait right after a 429 is this much longer: OCI stays shut a while
+PAUSE_SECOND_X = 1.15     # 429 twice in a row: the pause goes up 15% (at least 4 s)
+PAUSE_REPEAT_X = 1.5      # three or more in a row (or a real error): back off hard
 PAUSE_EDGE_STALE = 5      # 5 clean answers below the edge: the limit moved, go fast again
 
 
 def _next_delay(board: status_board.Board, verdict: str) -> int:
-    """Next pause in seconds (+0-5 s jitter). verdict: "ok" (OCI answered normally),
+    """Next wait in seconds (pause + 0-2 s jitter). verdict: "ok" (OCI answered normally),
     "429" (rate limited), "slow" (a real error: back off so it doesn't alert every few
     seconds; the edge is untouched), "keep" (network blip / 5xx: says nothing about
     our rate, pause unchanged)."""
     p = board.pause
+    waited = board.last_wait or p  # what this answer is about: the real wait, jitter included
     if verdict == "ok":
-        board.prev_429 = False
-        if board.edge and p < board.edge:
+        board.streak_429 = 0
+        if board.edge and waited < board.edge:
             board.below_edge += 1
         if board.hold:
             board.hold -= 1
@@ -209,16 +215,30 @@ def _next_delay(board: status_board.Board, verdict: str) -> int:
                     or board.below_edge >= PAUSE_EDGE_STALE)
             p -= PAUSE_FAST_STEP_S if fast else PAUSE_NEAR_STEP_S
     elif verdict == "429":
-        board.edge = p
-        p *= PAUSE_REPEAT_X if board.prev_429 else PAUSE_BACKOFF
+        board.streak_429 += 1
+        if board.streak_429 > 1:
+            waited = p  # that wait was stretched (x1.35): it isn't where the limit is
+        board.edge = waited
+        if board.streak_429 == 1:
+            p = max(waited * PAUSE_BACKOFF, waited + PAUSE_BACKOFF_MIN_S)
+        elif board.streak_429 == 2:
+            p = max(waited * PAUSE_SECOND_X, waited + 2 * PAUSE_BACKOFF_MIN_S)
+        else:
+            p = waited * PAUSE_REPEAT_X
         board.hold = PAUSE_HOLD_TRIES
         board.below_edge = 0
-        board.prev_429 = True
     elif verdict == "slow":
         p *= PAUSE_REPEAT_X
     board.pause = min(config.PAUSE_MAX_S, max(config.PAUSE_MIN_S, p))
+    wait = board.pause
+    if verdict == "429":
+        wait = min(config.PAUSE_MAX_S, wait * PAUSE_AFTER_429_X)
+    delay = int(wait) + random.randint(0, PAUSE_JITTER_S)
+    # After a "keep" the next wait may start from a call that never arrived (or from a
+    # scout shot): its length says nothing exact, so the pause itself stands in for it.
+    board.last_wait = None if verdict == "keep" else delay
     board.save()
-    return int(board.pause) + random.randint(0, 5)
+    return delay
 
 
 def _wait_for_turn(deadline: float, sc: "scout.Scout | None") -> None:
@@ -402,6 +422,7 @@ def run() -> None:
             # OCI's limit is closed right now: the normal launch must not follow at once
             # (it would get a 429 too and teach the pause an edge the shot caused).
             next_regular = max(next_regular, time.time() + board.pause)
+            board.last_wait = None  # the next launch follows the shot, not the last launch
             return max(1, int(next_regular - time.time()))
         delay = _next_delay(board, "keep" if shot else verdict)
         now_ts = time.time()
@@ -507,7 +528,8 @@ def run() -> None:
                     logger.warning("Rate limited: %s on the scout shot, next try in %d s",
                                    short, board.pause)
                 elif rate_limited:
-                    logger.warning("Rate limited: %s (pause now %d s)", short, board.pause)
+                    logger.warning("Rate limited: %s (next try in %d s, pause now %d s)",
+                                   short, delay, board.pause)
                 else:
                     transient_streak += 1
                     if transient_streak == 1:

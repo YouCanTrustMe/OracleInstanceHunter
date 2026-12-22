@@ -146,13 +146,14 @@ class Board:
                         if not str(j[1]).startswith("⏳")]
         self.last_429: float | None = s.get("last_429")  # unix time of the last 429
         # self-tuning pause (main._next_delay), kept across restarts: current pause,
-        # edge = the pause that last got a 429, hold = clean answers left to wait there
+        # edge = the wait that last got a 429, hold = clean answers left to wait there
         self.pause = float(s.get("pause") or config.PAUSE_START_S)
         self.pause = min(max(self.pause, config.PAUSE_MIN_S), config.PAUSE_MAX_S)
         self.edge: float | None = s.get("edge")
         self.hold = int(s.get("hold") or 0)
         self.below_edge = int(s.get("below_edge") or 0)  # clean answers in a row below the edge
-        self.prev_429 = bool(s.get("prev_429"))         # the last answer was a 429
+        self.streak_429 = int(s.get("prev_429") or 0)   # 429s in a row (older versions saved true/false)
+        self.last_wait: float | None = None  # the wait before the next call; unknown after a restart
         self.scout_interval: float | None = None  # set by main when the scout runs
         self.scout_health = lambda: ""            # main: the scout's error, if it fails
         self.scout = {**_zero_scout(), **s.get("scout", {})}
@@ -178,7 +179,7 @@ class Board:
         state = {"msg_id": self.msg_id, "day": self.day, "today": self.today, "total": self.total,
                  "total_since": self.total_since, "journal": self.journal, "pause": self.pause,
                  "edge": self.edge, "hold": self.hold, "last_429": self.last_429,
-                 "below_edge": self.below_edge, "prev_429": self.prev_429,
+                 "below_edge": self.below_edge, "prev_429": self.streak_429,
                  "scout": self.scout}
         try:
             tmp = STATE_FILE + ".tmp"

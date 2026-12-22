@@ -229,8 +229,10 @@ class LoopWithScout(unittest.TestCase):
 
         def launch(name, ad):
             calls.append(ad)
+            main._board.last_wait = 43  # left over from the last normal launch
             raise err(429, "TooManyRequests")
         b = self.run_hunter(launch, timeout=1.5)
+        self.assertIsNone(b.last_wait)  # the next launch follows the shot, not that one
         self.assertEqual(len(calls), 1)  # no shot every few seconds into a closed limit
         self.assertIsNone(b.edge)
         self.assertEqual(b.pause, 60)
