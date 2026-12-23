@@ -41,7 +41,6 @@ class ImageCache(unittest.TestCase):
         compute = mock.Mock()
         compute.launch_instance.side_effect = oci.exceptions.ServiceError(status, "X", {}, message)
         with mock.patch("oci.core.ComputeClient", return_value=compute), \
-                mock.patch("oci.core.VirtualNetworkClient"), \
                 mock.patch("oci_client._build_oci_config", return_value={}), \
                 mock.patch("oci_client._read_ssh_public_key", return_value="ssh-ed25519 x"):
             with self.assertRaises(oci.exceptions.ServiceError):
@@ -54,3 +53,17 @@ class ImageCache(unittest.TestCase):
     def test_capacity_error_keeps_the_cache(self):
         self.launch_fails(500, "Out of host capacity.")
         self.assertEqual(oci_client._image["id"], "image-1")
+
+    def test_success_returns_at_once_without_waiting_for_the_ip(self):
+        compute = mock.Mock()
+        compute.launch_instance.return_value.data.id = "ocid1.vm"
+        with mock.patch("oci.core.ComputeClient", return_value=compute), \
+                mock.patch("oci_client._build_oci_config", return_value={}), \
+                mock.patch("oci_client._read_ssh_public_key", return_value="ssh-ed25519 x"):
+            r = oci_client.launch_instance("arm", "x:EU-TEST-1-AD-1")
+        self.assertEqual((r["name"], r["id"]), ("arm", "ocid1.vm"))
+        compute.get_instance.assert_not_called()
+
+    def test_waiting_for_the_ip_never_raises(self):
+        with mock.patch("oci_client._build_oci_config", side_effect=OSError("no key")):
+            self.assertIsNone(oci_client.wait_for_public_ip("ocid1.vm"))

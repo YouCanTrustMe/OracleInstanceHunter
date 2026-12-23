@@ -136,13 +136,34 @@ def is_out_of_capacity(error: oci.exceptions.ServiceError) -> bool:
     return OUT_OF_CAPACITY_MSG in str(error.message)
 
 
-def _notify_success_safe(result: dict) -> None:
-    """Notify success without ever raising — the instance is already created, so
-    a Telegram failure must not prevent the loop from stopping."""
+def _report_win(result: dict) -> None:
+    """Wait for the new VM's IP, then send Telegram + keys + email. Never raises."""
     try:
-        notifier.notify_success(result["name"], result["public_ip"], result["region"])
+        ip = oci_client.wait_for_public_ip(result["id"]) or "pending"
+        logger.info("Instance ready: %s | IP: %s", result["name"], ip)
+        notifier.notify_success(result["name"], ip, result["region"])
     except Exception as e:
         logger.error("notify_success failed (instance IS created): %s", e)
+
+
+def _report_win_later(result: dict) -> None:
+    """_report_win off the hunting thread: it takes up to 5 min, and capacity for the next
+    slot may be gone by then. Not a daemon thread, so the process stays alive until the
+    keys are sent, also after the last win. (Killed by a restart meanwhile: the next start
+    announces the VM as already existing.)"""
+    threading.Thread(target=_report_win, args=(result,), name="report-win", daemon=False).start()
+
+
+def _tell(text: str, silent: bool = False) -> None:
+    """Telegram message that holds nobody up (a slow Telegram takes up to 10 s)."""
+    threading.Thread(target=notifier.send_message, args=(text, silent), daemon=True).start()
+
+
+SEEN_ALERT_EVERY_S = 600  # capacity that comes and goes: one Telegram alert per 10 min
+
+# A VM we just created counts as ours for this long even if OCI's listing doesn't show it
+# yet: forgetting it would launch its name again (a duplicate).
+FRESH_WIN_S = 600
 
 
 def _slot_names() -> list:
@@ -378,6 +399,7 @@ def run() -> None:
     board.have = set(have)  # a copy: the board renders from other threads
     board.poke()  # show the real slots now, not after the first attempt
     notified: set = set()
+    won_at: dict = {}  # name → when this run created it (see FRESH_WIN_S)
     if have:
         _announce_unnotified(have, notified)
     if len(have) >= target:
@@ -385,10 +407,20 @@ def run() -> None:
         _finish(board, "done", "🏁 all slots already filled")
         return
 
+    seen_alert_at = 0.0  # when the last "capacity seen" alert went out
+
+    def capacity_seen(ad: str) -> None:
+        """Called by the scout thread, before the launch it triggers."""
+        nonlocal seen_alert_at
+        board.scout_note("seen")
+        if time.time() - seen_alert_at >= SEEN_ALERT_EVERY_S:
+            seen_alert_at = time.time()
+            _tell(f"🔭 <b>OCI reports free ARM capacity in AD-{_ad_short(ad)}</b>, trying to grab it")
+
     sc = None
     if config.SCOUT_INTERVAL_S > 0:
         sc = scout.Scout(ads, config.SCOUT_INTERVAL_S, on_check=board.scout_checked,
-                         on_seen=lambda: board.scout_note("seen"))
+                         on_seen=capacity_seen)
         board.scout_interval = config.SCOUT_INTERVAL_S
         board.scout_health = sc.health
         threading.Thread(target=sc.run, args=(_stop_event,), daemon=True, name="scout").start()
@@ -465,11 +497,12 @@ def run() -> None:
             result = oci_client.launch_instance(next_name, ad)
             calm()
             have.add(result["name"])
+            won_at[result["name"]] = time.time()
             board.have = set(have)  # a copy: the board renders from other threads
-            logger.info("Instance created: %s | IP: %s (%d/%d)", result["name"], result["public_ip"], len(have), target)
-            _notify_success_safe(result)
+            logger.info("Instance created: %s (%d/%d)", result["name"], len(have), target)
+            _report_win_later(result)
             notified.add(result["name"])
-            board.event(f"🎉 created {result['name']} ({result['public_ip']})")
+            board.event(f"🎉 created {result['name']}")
             if sc:
                 board.scout_note("won" if shot else "missed")
             delay = plan("ok", shot)
@@ -488,6 +521,8 @@ def run() -> None:
                     sc.false_alarm(ad)
                     board.scout_note("false")
                     board.event(f"🔭 false alarm in AD-{_ad_short(ad)}")
+                    if time.time() - seen_alert_at < SEEN_ALERT_EVERY_S:  # the answer to that alert
+                        _tell(f"🔭 False alarm: AD-{_ad_short(ad)} is out of capacity", silent=True)
                     logger.info("Scout false alarm: launch said out of capacity [%s]; that AD's "
                                 "\"yes\" ignored until the report says no", ad_label)
                 else:
@@ -504,7 +539,7 @@ def run() -> None:
             # could hide a created VM — then re-list on 429 too.
             rate_limited = is_service and e.status == 429
             if not rate_limited:
-                have = _have_slots(have)
+                have = _have_slots(have) | {n for n, t in won_at.items() if time.time() - t < FRESH_WIN_S}
                 board.have = set(have)
                 _announce_unnotified(have, notified)
             delay = plan("429" if rate_limited else "keep" if _is_transient(e) else "slow", shot)

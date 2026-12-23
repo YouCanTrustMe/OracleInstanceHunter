@@ -109,11 +109,13 @@ def capacity_status(availability_domain: str) -> str:
     return report.shape_availabilities[0].availability_status
 
 
-def _wait_for_public_ip(compute, network, instance_id) -> str | None:
-    """Best-effort: wait for RUNNING and fetch the public IP. Never raises — the
-    instance is already created, so a failure here must not bubble up and make
-    the caller retry (which would create a duplicate)."""
+def wait_for_public_ip(instance_id: str) -> str | None:
+    """Best-effort: wait for RUNNING (up to 5 min) and fetch the public IP. Never
+    raises. Not part of launch_instance: the hunter goes on to the next slot meanwhile."""
     try:
+        oci_config = _build_oci_config()
+        compute = oci.core.ComputeClient(oci_config)
+        network = oci.core.VirtualNetworkClient(oci_config)
         oci.wait_until(
             compute,
             compute.get_instance(instance_id),
@@ -134,11 +136,12 @@ def _wait_for_public_ip(compute, network, instance_id) -> str | None:
 
 
 def launch_instance(instance_name: str = None, availability_domain: str = None) -> dict:
+    """One LaunchInstance call. Returns as soon as OCI accepted it (the VM is still
+    starting, no IP yet: wait_for_public_ip)."""
     instance_name = instance_name or config.INSTANCE_NAME
     availability_domain = availability_domain or config.AVAILABILITY_DOMAINS[0]
     oci_config = _build_oci_config()
     compute = oci.core.ComputeClient(oci_config)
-    network = oci.core.VirtualNetworkClient(oci_config)
 
     ssh_key = _read_ssh_public_key()
     image_id = _image_id(compute)
@@ -169,14 +172,10 @@ def launch_instance(instance_name: str = None, availability_domain: str = None) 
         if e.status in (400, 404) and not config.IMAGE_ID and "image" in str(e.message).lower():
             _image["id"] = None  # the cached image was withdrawn — look it up again next time
         raise
-    instance = response.data
-
-    # Instance now exists — fetch its IP best-effort (never raises, so the caller
-    # won't retry and create a duplicate). "pending" can be looked up later.
-    public_ip = _wait_for_public_ip(compute, network, instance.id)
-
+    # The instance now exists: nothing below may raise, or the caller would retry
+    # and create a duplicate.
     return {
-        "name": instance.display_name,
-        "public_ip": public_ip or "pending",
+        "name": instance_name,
+        "id": response.data.id,
         "region": config.OCI_REGION,
     }

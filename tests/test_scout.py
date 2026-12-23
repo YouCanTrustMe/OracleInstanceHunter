@@ -89,7 +89,7 @@ class ScoutUnit(unittest.TestCase):
     def test_false_alarmed_ad_ignored_until_report_says_no(self):
         seen = []
         s = self.make(["AVAILABLE", "AVAILABLE", "OUT_OF_HOST_CAPACITY", "AVAILABLE"], ads=(AD1,))
-        s.on_seen = lambda: seen.append(1)
+        s.on_seen = seen.append
         s.step()
         s.false_alarm(AD1)
         s.wake.clear()
@@ -180,10 +180,10 @@ class ScoutUnit(unittest.TestCase):
     def test_seen_counted_once_per_window(self):
         seen = []
         s = self.make(["AVAILABLE", "AVAILABLE", "OUT_OF_HOST_CAPACITY", "AVAILABLE"], ads=(AD1,))
-        s.on_seen = lambda: seen.append(1)
+        s.on_seen = seen.append
         for _ in range(4):
             s.step()
-        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen, [AD1, AD1])
 
 
 @mock.patch("main._bot_listener", lambda: None)
@@ -202,7 +202,8 @@ class LoopWithScout(unittest.TestCase):
         with mock.patch.object(main.config, "SCOUT_INTERVAL_S", 0.05), \
                 mock.patch.object(scout, "RETRY_NET_S", 0.2), \
                 mock.patch("oci_client.running_instance_names", lambda: set()), \
-                mock.patch("oci_client.capacity_status", lambda ad: status), \
+                mock.patch("oci_client.capacity_status", lambda ad: status() if callable(status) else status), \
+                mock.patch("oci_client.wait_for_public_ip", lambda i: "1.2.3.4"), \
                 mock.patch("oci_client.launch_instance", launch):
             t.start()
             t.join(timeout)
@@ -216,13 +217,29 @@ class LoopWithScout(unittest.TestCase):
 
         def launch(name, ad):
             calls.append((name, ad, time.time()))
-            return {"name": name, "public_ip": "1.2.3.4", "region": "eu-test-1"}
+            return {"name": name, "id": "ocid1", "region": "eu-test-1"}
         start = time.time()
         b = self.run_hunter(launch, timeout=2)
         self.assertEqual([c[0] for c in calls], ["arm"])  # the 2nd slot waits the pause
         self.assertLess(calls[0][2] - start, 1.5)  # not after the 60 s pause
         self.assertEqual(b.scout["won"], 1)
         self.assertEqual(b.pause, 60)  # scout shots don't teach the pause
+        self.assertEqual(len(self.texts("free ARM capacity in AD-1")), 1)
+        self.assertEqual(self.texts("False alarm"), [])
+
+    def texts(self, part):
+        return [p["text"] for m, p in _setup.sent if m == "sendMessage" and part in p.get("text", "")]
+
+    def test_capacity_that_flickers_alerts_once(self):
+        flip = iter(["AVAILABLE", "OUT_OF_HOST_CAPACITY"] * 1000)
+
+        def launch(name, ad):
+            raise err(500, "InternalError")
+        with mock.patch("oci_client.running_instance_names", lambda: set()):
+            b = self.run_hunter(launch, status=lambda: next(flip), timeout=1.5)
+        self.assertGreater(b.scout["seen"], 2)
+        self.assertEqual(len(self.texts("free ARM capacity")), 1)
+        self.assertGreaterEqual(len(self.texts("False alarm")), 1)
 
     def test_429_on_scout_shot_waits_the_pause_and_keeps_the_edge(self):
         calls = []
@@ -245,7 +262,7 @@ class LoopWithScout(unittest.TestCase):
         def launch(name, ad):
             if answers:
                 raise answers.pop(0)
-            return {"name": name, "public_ip": "1.2.3.4", "region": "eu-test-1"}
+            return {"name": name, "id": "ocid1", "region": "eu-test-1"}
         with mock.patch("main._is_transient", lambda e: True):
             b = self.run_hunter(launch, timeout=1.5)
         self.assertIn("arm", b.have)

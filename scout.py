@@ -37,7 +37,7 @@ class Scout:
         self.base = self.interval = interval
         self.check = check or oci_client.capacity_status
         self.on_check = on_check or (lambda: None)   # counts checks on the board
-        self.on_seen = on_seen or (lambda: None)     # capacity newly seen in an AD
+        self.on_seen = on_seen or (lambda ad: None)  # capacity newly seen in an AD; must not block: the launch waits for it
         self.wake = threading.Event()                # set on "yes" when not muted
         self._lock = threading.Lock()
         self._seen = {}       # ad → when the current "yes" window started
@@ -157,7 +157,7 @@ class Scout:
         if status == "AVAILABLE":
             if new:
                 logger.info("Scout: capacity AVAILABLE in %s", _short(ad))
-                self.on_seen()
+                self.on_seen(ad)
         elif started:
             logger.info("Scout: %s out of capacity again after %d s", _short(ad), now - started)
         if fire:
